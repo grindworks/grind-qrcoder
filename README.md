@@ -1,6 +1,6 @@
 # QR Coder 📱
 
-**A privacy-first, highly functional QR code generator that works completely offline.**
+**A highly functional QR code generator that makes every code in your browser.**
 
 [![Demo](https://img.shields.io/badge/Demo-Play_Now-blue?style=for-the-badge)](https://grindsite.com/tools/qrcoder/)
 
@@ -9,18 +9,17 @@
 <img src="./grind-qrcoder.jpg" width="800" alt="QR Coder Hero Image" />
 
 **QR Coder** is a PWA (Progressive Web App) that instantly converts any shared link—such as URLs, Wi-Fi settings, and SNS profiles—into high-quality QR codes.
-All entered data and configuration history are saved locally in the browser's IndexedDB. The app does not phone home: UI assets are self-contained, and once cached by the Service Worker it runs fully offline. Note that saved dashboard data (including Wi-Fi passwords of saved QR codes) is stored in IndexedDB in plaintext on your device; auto-drafts never keep Wi-Fi passwords. Optional AES-256-GCM encryption applies only when you export a `.qrcoder` backup with a password. To erase everything from this browser, run **Delete All Local Data** from the command palette (Ctrl/⌘+K).
+All entered data and configuration history are saved locally in the browser's IndexedDB. The app does not phone home: UI assets are self-contained, and once cached by the Service Worker it keeps working without a connection. Note that saved dashboard data (including Wi-Fi passwords of saved QR codes) is stored in IndexedDB in plaintext on your device; auto-drafts never keep Wi-Fi passwords. Optional AES-256-GCM encryption applies only when you export a `.qrcoder` backup with a password. To erase everything from this browser, run **Delete All Local Data** from the command palette (Ctrl/⌘+K).
 
 ## Philosophy & Features
 
-### 1. Privacy by Design (No SaaS, No Subscriptions)
-This application does not send user data to any external servers.
-By strictly specializing in QR code generation, it provides a secure, lightweight operating environment and perfectly protects user data privacy.
-**The source code is published as open-source, ensuring high transparency and security.**
+### 1. One Job, Done Well (No Subscriptions)
+It does one thing: make and manage QR codes, in a light environment. What you enter is not sent to external servers.
+**The source code is public, so anyone can check what it does.**
 
-### 2. Offline-First Architecture (PWA)
+### 2. Install as an App (PWA)
 There are no server-side processes or dependencies on external databases.
-Once you "Install as App" from your browser, all necessary resources are cached on your device. It launches and operates instantly without any delay, even in an environment with absolutely no network connection.
+Once you "Install as App" from your browser, all necessary resources are cached on your device. It launches quickly and keeps working without a network connection.
 
 ### 3. Advanced Design & Quality Control
 - **Advanced Customization:** You can apply gradient colors, change dot and corner shapes, place logos, and add custom frames like "SCAN ME".
@@ -37,13 +36,13 @@ Once you "Install as App" from your browser, all necessary resources are cached 
 - **Diverse Formats:** Supports a wide range of data types including URLs, Wi-Fi, vCards, Calendar Events, Geo-locations, Email, SMS, Cryptocurrency, SNS profiles, and media links.
 
 ### 5. Built-in Scanner & Verifier
-- **Secure Offline Scanning:** Verify the contents of any QR code securely without sending data to external servers.
+- **Scan in the Browser:** Check the contents of any QR code in your browser, without sending it to external servers.
 - **Camera & Image Support:** Use your device's camera or upload image files to quickly decode and safely verify the encoded information.
 
 ### 6. Strong Encryption & Seamless File Management
 Directly read and write local database files (`.qrcoder`) on your OS from the browser. Simply double-click the file on your OS to launch the app and automatically load the data (File Handling API).
 Alternatively, just **drag and drop** a `.qrcoder` backup file anywhere on the screen to instantly restore your workspace.
-When saving, strong encryption via `AES-256-GCM` using the Web Crypto API can be applied (PBKDF2-SHA256, passwords normalized with Unicode NFC, minimum 8 characters). Even if the file is leaked, it can never be decrypted without the password.
+When saving, strong encryption via `AES-256-GCM` using the Web Crypto API can be applied (PBKDF2-SHA256, passwords normalized with Unicode NFC, minimum 8 characters). Without the password the file cannot be read; a weak password can still be guessed, so use a strong one.
 
 - **🚨 Warning:** If you forget your password, due to the nature of encryption, data recovery is technically 100% impossible. Please manage your password carefully.
 - **💡 Recommended Browsers:** We strongly recommend using **Chrome** or **Edge**, which fully support direct overwrite saving (File System Access API). (In Safari/Firefox, it will be downloaded and saved as a new file each time).
@@ -56,14 +55,14 @@ When saving, strong encryption via `AES-256-GCM` using the Web Crypto API can be
 
 1. For security reasons, be sure to access `index.html` in an **HTTPS environment** (GitHub Pages, Vercel, etc.) or locally via `localhost`.
 2. Click the icon in the address bar or the button on the screen to "Install App" as a PWA.
-3. From then on, you can use it completely offline as a standalone application on your PC or smartphone.
+3. From then on, you can use it as a standalone application on your PC or smartphone, even without a connection.
 
 ## File Structure
 
 - `index.html`: Markup and Alpine.js UI bindings.
 - `main.js`: Application logic (QR generation, IndexedDB, encryption, command palette).
 - `input.css` → `styles.css`: Tailwind source and built stylesheet (`./build.sh`).
-- `sw.js`: Service Worker for the PWA (full offline capability, cache control).
+- `sw.js`: Service Worker for the PWA (offline use, cache control).
 - `manifest.json`: PWA Manifest.
 - `assets/`: Vendored libraries (Alpine, qr-code-styling, html5-qrcode, fflate, DOMPurify).
 
