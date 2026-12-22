@@ -227,6 +227,8 @@ function recordsEqual(a, b) {
 // Last state written to qrcodes_v2 (id -> shape clone); null until the first full write this session
 let persistedQrSnapshot = null;
 let isSavingToLibrary = false;
+// Saving warns at the same size, so a backup that can be saved can be opened again
+const MAX_BACKUP_BYTES = 200 * 1024 * 1024;
 // Set when a stored list could not be read, so an empty in-memory list never overwrites it
 let storageReadFailed = { qrcodes: false, templates: false, projects: false };
 
@@ -494,7 +496,7 @@ async function processQRCoderFile(file, handle = null, { skipEditorConfirm = fal
     }
   }
 
-  if (file.size > 20 * 1024 * 1024) {
+  if (file.size > MAX_BACKUP_BYTES) {
     await appAlert("File size is too large. Please select a valid .qrcoder file.");
     return;
   }
@@ -542,20 +544,6 @@ async function processQRCoderFile(file, handle = null, { skipEditorConfirm = fal
     // [New] Check if it's a theme (Design Assets) file
     const isThemeFile = fileNameEndsWith(file.name, '.qrcoder-theme') || parsedData.type === 'theme';
 
-    // A design-assets file is merged into the library, so it must not change the library's password
-    if (!isThemeFile) {
-      const pwInput = document.getElementById("file-password");
-      if (isEncrypted) {
-        if (decryptedWith) {
-          if (pwInput) pwInput.value = decryptedWith;
-          lastSavedPasswordHash = await sha256(decryptedWith);
-        }
-      } else {
-        if (pwInput) pwInput.value = "";
-        lastSavedPasswordHash = "";
-      }
-    }
-
     if (isThemeFile) {
       const importedBrands = parsedData.brandKits || [];
       const importedTemplates = parsedData.templates || [];
@@ -595,6 +583,7 @@ async function processQRCoderFile(file, handle = null, { skipEditorConfirm = fal
           await component.persistMyTemplates();
         }
       }
+      setDirty(true);
       component.showFlashNotification(`Imported design assets from "${file.name}"`);
       if (component.hapticFeedback) component.hapticFeedback('success');
       return;
@@ -629,11 +618,17 @@ async function processQRCoderFile(file, handle = null, { skipEditorConfirm = fal
       .filter(Boolean);
 
     let isOverwrite = false;
+    let isMerge = false;
+    const hasLibraryData =
+      component.savedQRCodes.length > 0 ||
+      component.brandKits.length > 0 ||
+      component.myTemplates.length > 0 ||
+      component.projects.some((project) => project.id !== 'default');
 
     // Add fail-safe to prevent data loss.
-    if (component.savedQRCodes && component.savedQRCodes.length > 0) {
+    if (hasLibraryData) {
       const shouldMerge = await appConfirm(
-        "QR codes are currently saved in the dashboard.\n" +
+        "The dashboard already holds QR codes, projects, brands or templates.\n" +
         "Do you want to \"merge\" the loaded backup data with the existing list?\n\n" +
         "[OK] = Add to existing data\n" +
         "[Cancel] = Overwrite or cancel loading"
@@ -666,6 +661,7 @@ async function processQRCoderFile(file, handle = null, { skipEditorConfirm = fal
           return; // Abort completely without doing anything.
         }
       } else {
+        isMerge = true;
         const projectIdMap = {};
 
         const mergeProjects = (currentList, newItems) => {
@@ -737,8 +733,16 @@ async function processQRCoderFile(file, handle = null, { skipEditorConfirm = fal
     if (isOverwrite || importedTemplates.length > 0) await component.persistMyTemplates();
 
     // Switch the save target only after the backup has been applied to the dashboard.
-    if (handle) fileHandle = handle;
-    setDirty(false);
+    if (isMerge) {
+      // The merged library is in no file yet: keep the current save target and password
+      setDirty(true);
+    } else {
+      const pwInput = document.getElementById("file-password");
+      if (pwInput) pwInput.value = decryptedWith;
+      lastSavedPasswordHash = decryptedWith ? await sha256(decryptedWith) : "";
+      if (handle) fileHandle = handle;
+      setDirty(false);
+    }
     component.showFlashNotification(`Loaded file "${file.name}"`);
     component.currentView = 'dashboard';
   } catch (err) {
@@ -820,6 +824,10 @@ async function saveQRCoderFile() {
 
     const encoder = new TextEncoder();
     let fileData = encoder.encode(dataString);
+    if (fileData.length + 1024 > MAX_BACKUP_BYTES) {
+      await appAlert("This library is too large to save as one backup (limit: 200 MB). Use smaller logos or delete QR codes you no longer need, then save again.");
+      return;
+    }
     const pwInput = document.getElementById("file-password");
 
     // Wait for UI redraw (Release main thread).
@@ -1554,6 +1562,8 @@ function qrCodeGenerator() {
     showNotification: false, // Toggle notification display.
     isUpdateNotification: false, // Track if notification is an app update
     notificationMessage: "", // Store notification message.
+    dashboardDraft: null, // The editor's own content while the dashboard borrows it to draw
+    isDrawingExport: false,
     showDownloadModal: false, // Toggle modal states.
     showUrlExportModal: false,
     showSaveModal: false,
@@ -2179,6 +2189,19 @@ function qrCodeGenerator() {
       if (type === 'error') navigator.vibrate([30, 50, 30, 50, 30]);
     },
 
+    // A logo becomes part of the exported SVG only when that changes neither the logo nor the QR code
+    canInlineSvgLogo(doc) {
+      const root = doc.documentElement;
+      if (!root || doc.querySelector("parsererror") || !root.getAttribute("viewBox")) return false;
+      return Array.from(doc.querySelectorAll("*")).every((el) => {
+        if (["style", "use", "image", "a", "script", "foreignobject"].includes(el.localName.toLowerCase())) return false;
+        return Array.from(el.attributes).every((attr) => {
+          if (attr.localName.toLowerCase() === "href") return attr.value.trim().startsWith("#");
+          return !/url\(\s*["']?(?!["'#\s])/i.test(attr.value);
+        });
+      });
+    },
+
     inlineSvgImages(svgClone) {
       const imageTags = Array.from(svgClone.querySelectorAll("image, img"));
       let hasInvalidImage = false;
@@ -2216,6 +2239,7 @@ function qrCodeGenerator() {
                   hasInvalidImage = true;
                   continue;
                 }
+                const originalSvg = svgString;
                 svgString = DOMPurify.sanitize(svgString, {
                   USE_PROFILES: { svg: true, svgFilters: true },
                   ADD_DATA_URI_TAGS: ['image'],
@@ -2231,7 +2255,9 @@ function qrCodeGenerator() {
                 const doc = parser.parseFromString(svgString, "image/svg+xml");
                 const innerSvg = doc.documentElement;
 
-                if (innerSvg && innerSvg.tagName.toLowerCase() === "svg" && !doc.querySelector("parsererror")) {
+                if (!this.canInlineSvgLogo(parser.parseFromString(originalSvg, "image/svg+xml"))) {
+                  // Stays an image below: isolated from the QR code, and unable to load or run anything
+                } else if (innerSvg && innerSvg.tagName.toLowerCase() === "svg" && !doc.querySelector("parsererror")) {
                   ['x', 'y', 'width', 'height'].forEach(attr => {
                     const val = img.getAttribute(attr);
                     if (val) innerSvg.setAttribute(attr, val);
@@ -2414,6 +2440,7 @@ function qrCodeGenerator() {
         'showImportModal', 'showBulkMoveModal', 'showBulkTagModal', 'showQaModal',
         'showUtmPresetManager'
       ].forEach(prop => this.$watch(prop, updateThemeColor));
+      ['showDownloadModal', 'showShareModal'].forEach(prop => this.$watch(prop, () => this.returnBorrowedEditor()));
 
       // Prevent and control exit via browser back (swipe back) using History API.
       window.addEventListener('popstate', async (e) => {
@@ -2892,6 +2919,9 @@ function qrCodeGenerator() {
 
     // Download QR code as PNG or SVG format.
     async downloadQrCode() {
+      await this.drawExport(() => this.drawAndDownloadQrCode());
+    },
+    async drawAndDownloadQrCode() {
       this.updateQrCode(false); // Force update to flush debounced inputs
 
       // Wait for async logo drawing and frame rendering to complete
@@ -6872,7 +6902,7 @@ function qrCodeGenerator() {
         return;
       }
       this.isBulkDownload = false;
-      this.editQRCode(qr.id, false); // Load data and render in background perfectly without screen jump
+      this.borrowEditorForDashboard(qr.id); // Load data and render in background perfectly without screen jump
       this.download.fileName = qr.name;
       this.download.format = 'png';
       this.download.size = 1024;
@@ -6883,7 +6913,7 @@ function qrCodeGenerator() {
 
       // Render QR in background if opened from dashboard to ensure frames are applied
       if (this.currentView === 'dashboard') {
-        this.editQRCode(qr.id, false);
+        this.borrowEditorForDashboard(qr.id);
       }
 
       this.showShareModal = true;
@@ -6912,7 +6942,32 @@ function qrCodeGenerator() {
         activeStepTab: this.activeStepTab,
         hasUnsavedEdit: this.hasUnsavedEdit,
         logoFileName: this.logoFileName,
+        saveProjectId: this.saveProjectId,
+        saveName: this.saveName,
+        saveMemo: this.saveMemo,
+        saveTags: this.saveTags,
+        downloadFileName: this.download.fileName,
       };
+    },
+    // Downloading or sharing from the dashboard borrows the editor to draw; give it back afterwards
+    borrowEditorForDashboard(id) {
+      if (!this.dashboardDraft) this.dashboardDraft = this.backupDraftState();
+      this.editQRCode(id, false);
+    },
+    returnBorrowedEditor() {
+      if (!this.dashboardDraft || this.isDrawingExport || this.showDownloadModal || this.showShareModal) return;
+      const draftBackup = this.dashboardDraft;
+      this.dashboardDraft = null;
+      this.restoreDraftState(draftBackup);
+    },
+    async drawExport(draw) {
+      this.isDrawingExport = true;
+      try {
+        await draw();
+      } finally {
+        this.isDrawingExport = false;
+        this.returnBorrowedEditor();
+      }
     },
     restoreDraftState(draftBackup) {
       if (!draftBackup) {
@@ -6926,6 +6981,11 @@ function qrCodeGenerator() {
       this.frame = draftBackup.frame;
       this.activeStepTab = draftBackup.activeStepTab;
       this.logoFileName = draftBackup.logoFileName;
+      this.saveProjectId = draftBackup.saveProjectId;
+      this.saveName = draftBackup.saveName;
+      this.saveMemo = draftBackup.saveMemo;
+      this.saveTags = draftBackup.saveTags;
+      this.download.fileName = draftBackup.downloadFileName;
 
       this.$nextTick(() => {
         this.updateQrCode(false);
@@ -7398,7 +7458,12 @@ function qrCodeGenerator() {
       const rawOptions = window.Alpine.raw(this.qrOptions);
       const { logo, ...restOptions } = rawOptions;
       const baseFrame = JSON.parse(JSON.stringify(window.Alpine.raw(this.frame)));
-      const baseFormData = JSON.parse(JSON.stringify(window.Alpine.raw(this.formData)));
+      // Unmapped fields take what was typed in the editor, but never the content of a saved QR code,
+      // and only for the type being imported
+      const baseFormData = JSON.parse(JSON.stringify(defaultFormData));
+      if (!this.editingQRCodeId && this.formData[this.selectedType]) {
+        baseFormData[this.selectedType] = JSON.parse(JSON.stringify(window.Alpine.raw(this.formData)[this.selectedType]));
+      }
 
       try {
         for (const row of this.csvData) {
@@ -7595,7 +7660,7 @@ function qrCodeGenerator() {
     async copyShareImage(qr) {
       try {
         // Reuse existing copy logic with customSize=512
-        await this.copyImageToClipboard(512); 
+        await this.drawExport(() => this.copyImageToClipboard(512));
         this.showShareModal = false; // Auto-close modal after copy to improve UX
       } catch (e) {
         console.error("Image copy failed", e);

@@ -15,6 +15,10 @@ Values, formats, past faults and reasons for this product. `AGENTS.md` is what t
 - Name: the app is shown as **QR Coder**, like Cash, Money and People. Internal identifiers never change: the IndexedDB name `GrindQRCoderDB_Standalone` (renaming it loses users' saved QR codes), the `grindqrcoder-` prefix of `CACHE_NAME` in `sw.js`, the `.qrcoder` and `.qrcoder-theme` extensions, the `GRINDEN2` format, the `/tools/qrcoder/` URL and the repository name.
 - Storage: IndexedDB `GrindQRCoderDB_Standalone`. Saved QR codes are written as a diff (changed records only); projects, templates and brand kits are rewritten whole.
 - Backups: `.qrcoder` (JSON) and `.qrcoder-theme` (design assets). Opened via the File System Access API, drag and drop, or `launchQueue`. Optional `GRINDEN2` encryption: minimum 8 characters, passwords normalized to NFC.
+- Opening a backup asks whether to merge or overwrite when the library holds any QR code, project, brand or template. A merge keeps the current save target and password and marks the library as unsaved. Backups open and save up to 200 MB (`MAX_BACKUP_BYTES`).
+- Downloading or sharing from the dashboard borrows the editor to draw (`borrowEditorForDashboard`) and then restores what was in it.
+- CSV import: unmapped fields take what was typed in the editor, never the content of a saved QR code, and only for the imported type.
+- SVG logos are inlined into an exported SVG only when nothing changes by it (`canInlineSvgLogo`); otherwise they stay an image.
 - Imports go through the `sanitizeImported*` helpers. Image fields accept `data:image/...` URLs only, so imported files cannot make the app load remote URLs.
 - Two unsaved-state flags:
   - `isDirty` (`setDirty()`): the library changed since the last `.qrcoder` save or load. Drives the unsaved badge and the warning when the tab closes.
