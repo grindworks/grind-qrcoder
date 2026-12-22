@@ -100,6 +100,35 @@ function hasOtherUrlScheme(value) {
   return /^(?:tel|sms|geo|data|javascript):/i.test(value) || /^[a-z][a-z0-9+.-]*:(?!\/\/|\d)/i.test(value);
 }
 
+// QR standard: blank modules needed on each side
+const QUIET_ZONE_MODULES = 4;
+
+// The size a QR code is drawn at: whole-pixel modules in an image close to baseSize.
+// With a margin, the image is resized so that the margin is exactly the quiet zone.
+function getQrLayout(modules, hasMargin, baseSize) {
+  if (!hasMargin) return { size: baseSize, margin: 0, moduleSize: Math.max(1, Math.floor(baseSize / modules)) };
+  const total = modules + QUIET_ZONE_MODULES * 2;
+  const moduleSize = Math.max(1, Math.round(baseSize / total));
+  return { size: moduleSize * total, margin: moduleSize * QUIET_ZONE_MODULES, moduleSize };
+}
+
+// QRCodeStyling with that layout. The number of modules is known only once the library has encoded
+// the data, so the size is set right before drawing. The class is made on first use because the
+// library loads after this file.
+let FittedQrCode = null;
+function createQrCode(options) {
+  FittedQrCode ||= class extends QRCodeStyling {
+    _setupSvg() {
+      if (!this._qr) return;
+      this._baseSize ||= this._options.width;
+      const layout = getQrLayout(this._qr.getModuleCount(), this._options.margin > 0, this._baseSize);
+      Object.assign(this._options, { width: layout.size, height: layout.size, margin: layout.margin });
+      super._setupSvg();
+    }
+  };
+  return new FittedQrCode(options);
+}
+
 function isValidGeoCoord(lat, lng) {
   const latitude = Number(lat);
   const longitude = Number(lng);
@@ -2687,7 +2716,7 @@ function qrCodeGenerator() {
 
     // Create QR code instance and render preview.
     initQrCode() {
-      this.qrCodeInstance = new QRCodeStyling({
+      this.qrCodeInstance = createQrCode({
         width: 320,
         height: 320,
         type: "svg",
@@ -3637,18 +3666,16 @@ function qrCodeGenerator() {
           break;
         }
       }
-      // The library draws whole-pixel modules in a 320px image; the rest becomes margin
       const modules = version * 4 + 17;
-      const moduleSize = Math.max(1, Math.floor((320 - this.qrOptions.margin * 2) / modules));
-      const imageModules = 320 / moduleSize;
+      const layout = getQrLayout(modules, this.qrOptions.margin > 0, 320);
+      const imageModules = layout.size / layout.moduleSize;
 
       // 2. Quiet Zone (20 points): the standard asks for 4 modules on each side
-      const quietModules = Math.max(0, (imageModules - modules) / 2);
-      const quietZonePass = this.includeQuietZone && quietModules >= 4;
-      const quietZoneScore = quietZonePass ? 20 : this.includeQuietZone ? 10 : 0;
-      const quietZoneValStr = quietZonePass ? 'Safe' : this.includeQuietZone ? `${quietModules.toFixed(1)} of 4 modules` : 'Missing';
+      const quietZonePass = this.includeQuietZone;
+      const quietZoneScore = quietZonePass ? 20 : 0;
+      const quietZoneValStr = quietZonePass ? 'Safe' : 'Missing';
       totalScore += quietZoneScore;
-      evaluations.push({ name: 'Quiet Zone', value: quietZoneValStr, score: quietZoneScore, max: 20, pass: quietZonePass, warn: this.includeQuietZone && !quietZonePass });
+      evaluations.push({ name: 'Quiet Zone', value: quietZoneValStr, score: quietZoneScore, max: 20, pass: quietZonePass, warn: false });
 
       // 3. Logo Coverage (20 points)
       let logoCoverageScore = 20;
@@ -6149,7 +6176,7 @@ function qrCodeGenerator() {
       let lastError = null;
       for (const size of sizes) {
         try {
-          const previewInstance = new QRCodeStyling({ ...options, width: size, height: size });
+          const previewInstance = createQrCode({ ...options, width: size, height: size });
           blob = await previewInstance.getRawData("svg");
           if (blob) break;
         } catch (err) {

@@ -36,7 +36,8 @@ Values, formats, past faults and reasons for this product. `AGENTS.md` is what t
 - Look, top bar, shortcuts, toasts, dialogs, wording and languages follow the UI section of the PWA rules (`pwa.md`). Do not restate them here; add only what differs.
 - Exempt from the PWA shape and toast rules: qrcoder keeps its own layout (tabs and cards), corner radius and shadows, and its own toast (`flash-toast`, placed by the app) next to the update prompt. Do not migrate it to `rounded-md` or `showToast`.
 - `flash-toast` and `update-toast` share one container, so a message never replaces the update prompt.
-- The Quiet Zone and Minimum Size results follow what the library draws: whole-pixel modules in a 320 px image, the rest as margin.
+- Margin (owner, 2026-12-23): always exactly 4 modules, whatever the content. `getQrLayout` picks whole-pixel modules and an image size near 320 px; `createQrCode` applies it to the editor, exports and thumbnails, so never call `new QRCodeStyling` directly. The Minimum Size result uses the same layout.
+- A saved `qrOptions.margin` only means on (above 0) or off (0); its value is not a size. With the margin off, the image stays 320 px.
 - Use `@input.debounce`, never `x-model.debounce`.
 - Dialogs: `appAlert()`, `appConfirm()` and `appPrompt()` follow the signatures in the PWA rules (`pwa.md`). They are Alpine modals; in Alpine handlers use `await appConfirm(...)`.
 - Product-specific top-bar controls: none. QR Coder has no Alt+N; it has Undo and Redo (Cmd/Ctrl+Z, Cmd/Ctrl+Y) instead.
