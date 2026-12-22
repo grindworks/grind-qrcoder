@@ -95,6 +95,11 @@ function normalizeWifiEncryption(value) {
   return "";
 }
 
+// "mailto:x" or "tel:1" names another kind of link; "localhost:3000" is a host and its port
+function hasOtherUrlScheme(value) {
+  return /^(?:tel|sms|geo|data|javascript):/i.test(value) || /^[a-z][a-z0-9+.-]*:(?!\/\/|\d)/i.test(value);
+}
+
 function isValidGeoCoord(lat, lng) {
   const latitude = Number(lat);
   const longitude = Number(lng);
@@ -230,7 +235,7 @@ let isSavingToLibrary = false;
 // Saving warns at the same size, so a backup that can be saved can be opened again
 const MAX_BACKUP_BYTES = 200 * 1024 * 1024;
 // Set when a stored list could not be read, so an empty in-memory list never overwrites it
-let storageReadFailed = { qrcodes: false, templates: false, projects: false };
+let storageReadFailed = { qrcodes: false, templates: false, projects: false, brandKits: false };
 
 function idbTransactionDone(tx) {
   return new Promise((resolve, reject) => {
@@ -487,9 +492,39 @@ function setDirty(state) {
   }
 }
 
+// Size and time of the open backup as this tab last read or wrote it
+let knownFileState = null;
+let isSavingBackup = false;
+
+async function rememberFileState(handle, file = null) {
+  try {
+    const current = file || await handle.getFile();
+    knownFileState = { handle, size: current.size, lastModified: current.lastModified };
+  } catch (e) {
+    knownFileState = null;
+  }
+}
+
+// Ask before replacing changes that another app, tab or synced device made to the open file
+async function confirmFileUnchanged(handle) {
+  if (!knownFileState || knownFileState.handle !== handle) return true;
+  let current;
+  try {
+    current = await handle.getFile();
+  } catch (e) {
+    return true; // Missing or unreadable: the write below reports it
+  }
+  if (current.size === knownFileState.size && current.lastModified === knownFileState.lastModified) return true;
+  return appConfirm(`“${handle.name}” has been changed outside this window since you opened it.\n\nSave and replace those changes? To keep both, cancel, open the file and choose to merge.`);
+}
+
 async function processQRCoderFile(file, handle = null, { skipEditorConfirm = false } = {}) {
   // Warn and confirm before overwriting unsaved changes in the editor.
   const component = window.$app;
+  if (isSavingBackup) {
+    component.showFlashNotification("Please wait until the current save finishes.");
+    return;
+  }
   if (!skipEditorConfirm && component && component.hasUnsavedEdit) {
     if (!await appConfirm("You have unsaved changes in the editor. Discard them and load the file?")) {
       return;
@@ -668,6 +703,8 @@ async function processQRCoderFile(file, handle = null, { skipEditorConfirm = fal
           const existingIds = new Set(currentList.map(item => item.id));
           const result = [...currentList];
           for (const item of newItems) {
+            const sameProject = currentList.find(project => project.id === item.id && (item.id === 'default' || project.name === item.name));
+            if (sameProject) continue; // Its QR codes join the project that is already here
             if (!existingIds.has(item.id)) {
               result.push(item);
             } else {
@@ -736,11 +773,17 @@ async function processQRCoderFile(file, handle = null, { skipEditorConfirm = fal
     if (isMerge) {
       // The merged library is in no file yet: keep the current save target and password
       setDirty(true);
+      if (handle && fileHandle && typeof handle.isSameEntry === 'function' && typeof fileHandle.createWritable === 'function' && await handle.isSameEntry(fileHandle)) {
+        rememberFileState(fileHandle, file); // Its outside changes are now part of the library
+      }
     } else {
       const pwInput = document.getElementById("file-password");
       if (pwInput) pwInput.value = decryptedWith;
       lastSavedPasswordHash = decryptedWith ? await sha256(decryptedWith) : "";
-      if (handle) fileHandle = handle;
+      if (handle) {
+        fileHandle = handle;
+        rememberFileState(handle, file);
+      }
       setDirty(false);
     }
     component.showFlashNotification(`Loaded file "${file.name}"`);
@@ -757,7 +800,7 @@ async function loadQRCoderFile() {
     if (!await appConfirm("You have unsaved changes in the editor. Discard them and load the file?")) return;
   }
   if (isDirty) {
-    if (!await appConfirm("You have unsaved changes (dashboard). Discard them and load another backup?")) return;
+    if (!await appConfirm("You have unsaved changes (dashboard). Open another backup?\n\nYou can merge it with the dashboard in the next step.")) return;
   }
   try {
     let file;
@@ -788,7 +831,18 @@ async function loadQRCoderFile() {
 }
 
 async function saveQRCoderFile() {
+  if (isSavingBackup) return;
+  isSavingBackup = true;
+  try {
+    await writeQRCoderFile();
+  } finally {
+    isSavingBackup = false;
+  }
+}
+
+async function writeQRCoderFile() {
   const component = window.$app;
+  let targetFileHandle = fileHandle;
   const editorBlockReason = component && component.hasUnsavedEdit ? component.getQrPayloadBlockReason() : "";
 
   // Attempt to save to dashboard automatically if there are unsaved edits.
@@ -866,20 +920,23 @@ async function saveQRCoderFile() {
     if ("showSaveFilePicker" in window) {
       try {
         // Open save destination dialog only if no file has been selected yet.
-        if (!fileHandle || typeof fileHandle.createWritable !== 'function') {
-          fileHandle = await window.showSaveFilePicker({
-            suggestedName: fileHandle ? fileHandle.name : "Data.qrcoder",
+        if (!targetFileHandle || typeof targetFileHandle.createWritable !== 'function') {
+          targetFileHandle = await window.showSaveFilePicker({
+            suggestedName: targetFileHandle ? targetFileHandle.name : "Data.qrcoder",
             types: [{ description: "QR Coder Database", accept: { "application/json": [".qrcoder"] } }]
           });
         } else {
-          const hasPermission = await verifyFilePermission(fileHandle, true);
+          const hasPermission = await verifyFilePermission(targetFileHandle, true);
           if (!hasPermission) {
             throw new DOMException("Permission to write to file was denied.", "NotAllowedError");
           }
+          if (!await confirmFileUnchanged(targetFileHandle)) return;
         }
-        const writable = await fileHandle.createWritable();
+        const writable = await targetFileHandle.createWritable();
         await writable.write(fileData);
         await writable.close();
+        fileHandle = targetFileHandle;
+        await rememberFileState(targetFileHandle);
       } catch (err) {
         // Rethrow error to be handled by outer catch and finally blocks.
         throw err;
@@ -891,12 +948,14 @@ async function saveQRCoderFile() {
       a.target = "_blank";
       a.rel = "noopener";
       a.href = url;
-      a.download = fileHandle && fileHandle.name ? fileHandle.name : "Data.qrcoder";
+      a.download = targetFileHandle && targetFileHandle.name ? targetFileHandle.name : "Data.qrcoder";
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
       setTimeout(() => URL.revokeObjectURL(url), 10000); // Safari fix
       fileHandle = { name: a.download };
+      // The browser does not report a cancelled download, so the user confirms it
+      if (!await appConfirm("Download started. If the file saved successfully, clear the unsaved-changes indicator?")) return;
     }
 
     lastSavedPasswordHash = currentPasswordHash;
@@ -1560,7 +1619,7 @@ function qrCodeGenerator() {
     selectedType: "url", // Track selected QR code type.
     activeStepTab: "content", // Track active tab in generator ('content', 'design', 'logo').
     showNotification: false, // Toggle notification display.
-    isUpdateNotification: false, // Track if notification is an app update
+    updatePromptMessage: "", // Shown until the user reloads or closes it
     notificationMessage: "", // Store notification message.
     dashboardDraft: null, // The editor's own content while the dashboard borrows it to draw
     isDrawingExport: false,
@@ -1965,10 +2024,23 @@ function qrCodeGenerator() {
       if (this.qrQuality.issues.some(i => i.id === 'capacity_error')) return "Data size exceeds the QR code limit.";
       if (this.selectedType === 'url') {
         this.validateUrl();
-        if (this.urlError) return this.urlError;
       }
+      return this.getDrawnQrBlockReason();
+    },
+    // Why the QR code in the editor must not leave the app; "" when it is fine
+    getDrawnQrBlockReason() {
+      if (this.qrQuality.issues.some(i => i.id === 'capacity_error')) return "Data size exceeds the QR code limit.";
+      if (this.selectedType === 'url') {
+        const urlProblem = this.getUrlProblem(this.formData.url.address);
+        if (urlProblem) return urlProblem;
+      }
+      if (this.isWifiPasswordMissing) return "Enter the Wi-Fi password, or set the encryption to None.";
       if (!(this.getQrDataString() || '').trim()) return "Please fill in the required fields first.";
       return "";
+    },
+    get isWifiPasswordMissing() {
+      const { ssid, password, encryption } = this.formData.wifi || {};
+      return this.selectedType === 'wifi' && Boolean(String(ssid || "").trim()) && !password && normalizeWifiEncryption(encryption) !== "None";
     },
 
     get isUrlLong() {
@@ -2282,6 +2354,58 @@ function qrCodeGenerator() {
       return hasInvalidImage;
     },
 
+    // Copy of the QR code on screen, ready to export at the given width
+    buildExportSvg(width) {
+      const visibleCanvas = this.showSceneModal ? this.$refs.modalQrCanvas : this.$refs.qrCodeCanvas;
+      const svgElement = visibleCanvas.querySelector("svg");
+      if (!svgElement) return null;
+
+      const svgClone = svgElement.cloneNode(true);
+      const svgViewBox = svgElement.viewBox.baseVal;
+      const aspectRatio = svgViewBox.height > 0 ? svgViewBox.width / svgViewBox.height : 1;
+      let finalWidth = width;
+      let finalHeight = width / Math.max(aspectRatio, 0.0001);
+
+      // iOS Safari Canvas size limit prevention (Max 16.7 MP)
+      const MAX_CANVAS_AREA = 16000000;
+      if (finalWidth * finalHeight > MAX_CANVAS_AREA) {
+        const scale = Math.sqrt(MAX_CANVAS_AREA / (finalWidth * finalHeight));
+        finalWidth = Math.floor(finalWidth * scale);
+        finalHeight = Math.floor(finalHeight * scale);
+      }
+
+      svgClone.setAttribute("width", `${finalWidth}px`);
+      svgClone.setAttribute("height", `${finalHeight}px`);
+      svgClone.style.width = "";
+      svgClone.style.height = "";
+      svgClone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+      svgClone.setAttribute("xmlns:xlink", "http://www.w3.org/1999/xlink");
+
+      // Add generator credit as metadata
+      const descEl = document.createElementNS("http://www.w3.org/2000/svg", "desc");
+      descEl.textContent = "Generated by QR Coder (https://grindsite.com/tools/qrcoder/)";
+      svgClone.insertBefore(descEl, svgClone.firstChild);
+
+      if (this.download.transparentBg) {
+        const bgRect = Array.from(svgClone.children).find(el => el.tagName.toLowerCase() === 'rect');
+        [bgRect, ...svgClone.querySelectorAll(".qr-frame-bg")].filter(Boolean).forEach((el) => {
+          el.setAttribute("fill", "transparent");
+          el.style.fill = "transparent";
+        });
+      }
+
+      this.inlineSvgImages(svgClone);
+      const blob = new Blob([new XMLSerializer().serializeToString(svgClone)], { type: "image/svg+xml;charset=utf-8" });
+      return { blob, width: finalWidth, height: finalHeight };
+    },
+    // Tell which QR codes are missing from a ZIP, and why
+    async reportSkippedExports(skipped) {
+      const lines = skipped.slice(0, 10).map(({ name, reason }) => `• ${name}: ${reason}`);
+      if (skipped.length > 10) lines.push(`…and ${skipped.length - 10} more`);
+      this.hapticFeedback('error');
+      await appAlert(`${skipped.length} QR code${skipped.length > 1 ? 's were' : ' was'} not exported:\n\n${lines.join('\n')}`);
+    },
+
     normalizeHexColor(c, defaultColor = "#ffffff") {
       if (!c) return defaultColor;
       let hex = c.trim().toUpperCase();
@@ -2305,6 +2429,7 @@ function qrCodeGenerator() {
     applyUtmParams(baseUrlStr, utmObj) {
       let urlStr = String(baseUrlStr || "").trim();
       if (!urlStr) return '';
+      if (hasOtherUrlScheme(urlStr)) return "about:blank";
 
       // Require "://" so hostnames like localhost:3000 are not treated as schemes
       if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(urlStr)) {
@@ -3226,7 +3351,8 @@ function qrCodeGenerator() {
             return String(str).replace(/([\\"|;,:])/g, "\\$1");
           };
           const normalizedEnc = normalizeWifiEncryption(encryption) || (["WPA/WPA2", "WPA3", "WEP", "None"].includes(encryption) ? encryption : "");
-          if (ssid && String(ssid).trim() && normalizedEnc) {
+          // A protected network without its password makes a QR code that cannot connect
+          if (ssid && String(ssid).trim() && normalizedEnc && (password || normalizedEnc === "None")) {
             const encType = normalizedEnc === "WPA/WPA2" ? "WPA" : (normalizedEnc === "WPA3" ? "SAE" : (normalizedEnc === "None" ? "nopass" : normalizedEnc));
             const hiddenFlag = hidden ? "H:true;" : "";
             // Quote values so numeric-only SSIDs/passwords are not read as hex
@@ -3332,6 +3458,11 @@ function qrCodeGenerator() {
               data = cleanId;
               break;
             }
+            // A pasted profile address such as instagram.com/name
+            if (/^(?:[a-z0-9-]+\.)+[a-z]{2,}\/\S/i.test(cleanId)) {
+              data = `https://${cleanId}`;
+              break;
+            }
             switch (service) {
               case "x":
                 data = `https://twitter.com/${encodeURIComponent(cleanId)}`;
@@ -3368,7 +3499,9 @@ function qrCodeGenerator() {
                 break;
               case "whatsapp":
                 {
-                  let waUrl = `https://wa.me/${encodeURIComponent(cleanId.replace(/[^0-9]/g, ''))}`;
+                  const waNumber = cleanId.replace(/[^0-9]/g, '');
+                  if (!waNumber) break;
+                  let waUrl = `https://wa.me/${waNumber}`;
                   if (this.formData.sns.message) {
                     waUrl += `?text=${encodeURIComponent(this.formData.sns.message)}`;
                   }
@@ -3494,13 +3627,28 @@ function qrCodeGenerator() {
       totalScore += contrastScore;
       evaluations.push({ name: 'Contrast', value: contrastValStr, score: contrastScore, max: 30, pass: contrastPass, warn: contrastWarn });
 
-      // 2. Quiet Zone (20 points)
-      let quietZoneScore = 0;
-      if (this.includeQuietZone) {
-        quietZoneScore = 20;
+      // Estimate version
+      const byteSize = new Blob([this.getQrDataString()]).size;
+      let version = 40;
+      const ecc = this.qrOptions.errorCorrectionLevel;
+      for (const cap of QR_CAPACITY_TABLE) {
+        if (byteSize <= cap[ecc]) {
+          version = cap.v;
+          break;
+        }
       }
+      // The library draws whole-pixel modules in a 320px image; the rest becomes margin
+      const modules = version * 4 + 17;
+      const moduleSize = Math.max(1, Math.floor((320 - this.qrOptions.margin * 2) / modules));
+      const imageModules = 320 / moduleSize;
+
+      // 2. Quiet Zone (20 points): the standard asks for 4 modules on each side
+      const quietModules = Math.max(0, (imageModules - modules) / 2);
+      const quietZonePass = this.includeQuietZone && quietModules >= 4;
+      const quietZoneScore = quietZonePass ? 20 : this.includeQuietZone ? 10 : 0;
+      const quietZoneValStr = quietZonePass ? 'Safe' : this.includeQuietZone ? `${quietModules.toFixed(1)} of 4 modules` : 'Missing';
       totalScore += quietZoneScore;
-      evaluations.push({ name: 'Quiet Zone', value: this.includeQuietZone ? 'Safe' : 'Missing', score: quietZoneScore, max: 20, pass: this.includeQuietZone, warn: false });
+      evaluations.push({ name: 'Quiet Zone', value: quietZoneValStr, score: quietZoneScore, max: 20, pass: quietZonePass, warn: this.includeQuietZone && !quietZonePass });
 
       // 3. Logo Coverage (20 points)
       let logoCoverageScore = 20;
@@ -3564,22 +3712,9 @@ function qrCodeGenerator() {
       evaluations.push({ name: 'ECC Margin', value: eccMarginValStr, score: eccMarginScore, max: 15, pass: eccPass, warn: eccWarn });
 
       // 5. Module Density (15 points)
-      const currentDataStr = this.getQrDataString();
-      const byteSize = new Blob([currentDataStr]).size;
-
       // Ensure data size limits are flagged (blocking errors come from generation catch)
       if (byteSize > 180) {
         this.qrQuality.issues.push({ id: 'capacity_warning', status: "warning", message: `Large data size (${byteSize} Bytes). Ensure a good scanning environment.` });
-      }
-
-      // Estimate version
-      let version = 40;
-      const ecc = this.qrOptions.errorCorrectionLevel;
-      for (const cap of QR_CAPACITY_TABLE) {
-        if (byteSize <= cap[ecc]) {
-          version = cap.v;
-          break;
-        }
       }
 
       let densityScore = 0;
@@ -3601,8 +3736,7 @@ function qrCodeGenerator() {
       totalScore += densityScore;
       evaluations.push({ name: 'Density', value: `V.${version}`, score: densityScore, max: 15, pass: densityPass, warn: densityWarn });
 
-      const modules = version * 4 + 17;
-      const minSize = Math.ceil((modules + (this.includeQuietZone ? 8 : 0)) * 0.38);
+      const minSize = Math.ceil(imageModules * 0.38);
 
       this.qrQuality.minSize = minSize;
       this.qrQuality.densityVersion = version;
@@ -3667,7 +3801,7 @@ function qrCodeGenerator() {
 
       this.frame = JSON.parse(JSON.stringify(window.Alpine.raw(state.frame)));
       if (state.formData) this.formData = JSON.parse(JSON.stringify(window.Alpine.raw(state.formData)));
-      this.includeQuietZone = this.qrOptions.margin > 0;
+      this.syncEditorChecks();
       this.updateQrCode(false);
     },
     generatePresetTemplates() {
@@ -4804,16 +4938,12 @@ function qrCodeGenerator() {
       const p = this.projects.find(proj => proj.id === this.currentProjectId);
       return p ? p.name.replace(/[\\/:*?"<>|]/g, "-").replace(/\s+/g, "_") : 'Project';
     },
-    showFlashNotification(message, isUpdate = false) {
+    showFlashNotification(message) {
       this.notificationMessage = message;
-      this.isUpdateNotification = isUpdate;
       this.showNotification = true;
       if (this.notificationTimeout) clearTimeout(this.notificationTimeout);
-      // Update prompts stay until the user acts or another message replaces them
-      if (isUpdate) return;
       this.notificationTimeout = setTimeout(() => {
         this.showNotification = false;
-        setTimeout(() => { this.isUpdateNotification = false; }, 300);
       }, 4000);
     },
     generateUniqueId() {
@@ -4887,13 +5017,17 @@ function qrCodeGenerator() {
         color: this.normalizeHexColor(this.qrOptions.cornerDotColor, "#000000"),
       };
     },
-    validateUrl() {
-      const url = this.formData.url.address || "";
-      if (url.trim() === "") {
-        this.urlError = "URL is required.";
+    // What is wrong with a website URL; "" when it can be used
+    getUrlProblem(address) {
+      const url = String(address || "").trim();
+      if (url === "") {
+        return "URL is required.";
+      } else if (/^mailto:/i.test(url) || (!/^[a-z][a-z0-9+.-]*:/i.test(url) && isValidEmailAddress(url))) {
+        return "This is an email address. Choose the Email type instead.";
       } else {
         try {
-          let fullUrl = url.trim();
+          let fullUrl = url;
+          if (hasOtherUrlScheme(fullUrl)) throw new Error("Invalid protocol");
           if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(fullUrl)) {
             fullUrl = "https://" + fullUrl;
           }
@@ -4909,12 +5043,20 @@ function qrCodeGenerator() {
           if (!isLocalhost && !isIpv4 && !isIpv6 && !isDomain) {
             throw new Error("Invalid domain");
           }
-          this.urlError = "";
+          return "";
         } catch (_) {
-          this.urlError = "Please enter a valid URL (e.g., example.com).";
+          return "Please enter a valid URL (e.g., example.com).";
         }
       }
+    },
+    validateUrl() {
+      this.urlError = this.getUrlProblem(this.formData.url.address);
       this.updateQrCode();
+    },
+    // After other content is put in the editor, results of earlier checks no longer apply
+    syncEditorChecks() {
+      this.includeQuietZone = this.qrOptions.margin > 0;
+      this.urlError = this.selectedType === 'url' ? this.getUrlProblem(this.formData.url.address) : "";
     },
     removeLogo() {
       this.qrOptions.logo = "";
@@ -5613,6 +5755,7 @@ function qrCodeGenerator() {
         const zipData = {};
         const variations = qr.formData.url.variations;
         const nameCountMap = {};
+        const skipped = [];
 
         // 1. Load the base design of the parent QR into the editor (without screen transition)
         this.editQRCode(qr.id, false);
@@ -5625,77 +5768,48 @@ function qrCodeGenerator() {
           const variation = variations[i];
           const vUrl = this.generateVariantUrl(qr.formData.url.address, variation);
 
+          const variantName = (variation.name || `variant_${i + 1}`).trim();
+          const urlProblem = this.getUrlProblem(variation.customUrl?.trim() || qr.formData.url.address);
+          if (urlProblem) {
+            skipped.push({ name: variantName, reason: urlProblem });
+            continue;
+          }
+
           // 2. Update QR Code with the variation URL only
-          this.qrCodeInstance.update({ data: vUrl });
+          try {
+            this.qrCodeInstance.update({ data: vUrl });
+          } catch (drawErr) {
+            skipped.push({ name: variantName, reason: "Data size exceeds the QR code limit." });
+            continue;
+          }
           this.applyFrame(); // Re-draw frame
 
           await new Promise(resolve => setTimeout(resolve, 300)); // Wait for SVG & frame DOM reflection
 
-          // 3. Clone the on-screen SVG element
-          const visibleCanvas = this.showSceneModal ? this.$refs.modalQrCanvas : this.$refs.qrCodeCanvas;
-          const svgElement = visibleCanvas.querySelector("svg");
-          if (!svgElement) continue;
-
-          const svgClone = svgElement.cloneNode(true);
-          const svgViewBox = svgElement.viewBox.baseVal;
-          const aspectRatio = svgViewBox.height > 0 ? svgViewBox.width / svgViewBox.height : 1;
-          const canvasWidth = this.download.size || 1024;
-          const canvasHeight = canvasWidth / Math.max(aspectRatio, 0.0001);
-
-          // iOS Safari Canvas size limit prevention (Max 16.7 MP)
-          const MAX_CANVAS_AREA = 16000000;
-          let finalWidth = canvasWidth;
-          let finalHeight = canvasHeight;
-
-          if (finalWidth * finalHeight > MAX_CANVAS_AREA) {
-            const scale = Math.sqrt(MAX_CANVAS_AREA / (finalWidth * finalHeight));
-            finalWidth = Math.floor(finalWidth * scale);
-            finalHeight = Math.floor(finalHeight * scale);
+          // 3. Copy the drawn QR code
+          const exported = this.buildExportSvg(this.download.size || 1024);
+          if (!exported) {
+            skipped.push({ name: variantName, reason: "It could not be drawn." });
+            continue;
           }
+          const safeSvgUrl = URL.createObjectURL(exported.blob);
 
-          svgClone.setAttribute("width", `${finalWidth}px`);
-          svgClone.setAttribute("height", `${finalHeight}px`);
-          svgClone.style.width = "";
-          svgClone.style.height = "";
-          svgClone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
-          svgClone.setAttribute("xmlns:xlink", "http://www.w3.org/1999/xlink");
-
-          // Add generator credit as metadata
-          const descEl = document.createElementNS("http://www.w3.org/2000/svg", "desc");
-          descEl.textContent = "Generated by QR Coder (https://grindsite.com/tools/qrcoder/)";
-          svgClone.insertBefore(descEl, svgClone.firstChild);
-
-          if (this.download.transparentBg) {
-            const bgRect = Array.from(svgClone.children).find(el => el.tagName.toLowerCase() === 'rect');
-            if (bgRect) {
-              bgRect.setAttribute("fill", "transparent");
-              bgRect.style.fill = "transparent";
-            }
-          }
-
-          // 4. Illustrator compatibility & SVG sanitization (same as bulkDownloadZIP)
-          this.inlineSvgImages(svgClone);
-
-          const finalSvgStr = new XMLSerializer().serializeToString(svgClone);
-          const svgBlob = new Blob([finalSvgStr], { type: "image/svg+xml;charset=utf-8" });
-          const safeSvgUrl = URL.createObjectURL(svgBlob);
-
-          // 5. Convert SVG to PNG Blob
+          // 4. Convert SVG to PNG Blob
           let fileBytes;
           try {
-            const pngBlob = await this.svgDataUrlToPngBlob(safeSvgUrl, finalWidth, finalHeight);
+            const pngBlob = await this.svgDataUrlToPngBlob(safeSvgUrl, exported.width, exported.height);
             const arrayBuffer = await pngBlob.arrayBuffer();
             fileBytes = new Uint8Array(arrayBuffer);
           } catch (itemErr) {
             console.warn(`[Skip] Failed to process variation: ${variation.name}`, itemErr);
+            skipped.push({ name: variantName, reason: "The image could not be created." });
             continue; // Skip failed variant and proceed to next
           } finally {
             URL.revokeObjectURL(safeSvgUrl);
           }
 
-          // 6. Handle duplicate names and store
-          let baseName = (variation.name || `variant_${i + 1}`).trim();
-          let safeName = baseName.replace(/[\\/:*?"<>|]/g, "_").replace(/[\s.]+$/, "");
+          // 5. Handle duplicate names and store
+          let safeName = variantName.replace(/[\\/:*?"<>|]/g, "_").replace(/[\s.]+$/, "");
           if (!safeName) safeName = "Unnamed_Variant";
 
           let finalName = safeName;
@@ -5713,6 +5827,12 @@ function qrCodeGenerator() {
           }
 
           zipData[`${finalName}.png`] = fileBytes;
+        }
+
+        const exportedCount = Object.keys(zipData).length;
+        if (exportedCount === 0) {
+          await this.reportSkippedExports(skipped);
+          return;
         }
 
         this.exportProgress = 'Creating ZIP...';
@@ -5735,8 +5855,9 @@ function qrCodeGenerator() {
           });
         });
 
-        this.showFlashNotification(`Exported ${variations.length} variants as ZIP.`);
-        this.hapticFeedback('success');
+        this.showFlashNotification(`Exported ${exportedCount} of ${variations.length} variants as ZIP.`);
+        if (skipped.length > 0) await this.reportSkippedExports(skipped);
+        else this.hapticFeedback('success');
       } catch (e) {
         console.error('Failed to export variations', e);
         this.showFlashNotification('Failed to create ZIP file.');
@@ -6158,8 +6279,10 @@ function qrCodeGenerator() {
         const tx = db.transaction('drafts', 'readwrite');
         tx.objectStore('drafts').put(draftData, 'current_draft');
         await idbTransactionDone(tx);
+        return true;
       } catch (e) {
         console.warn('Failed to save draft', e);
+        return false;
       }
     },
     async clearDraft() {
@@ -6205,6 +6328,7 @@ function qrCodeGenerator() {
                 wifiPasswordMissing = !storedPassword;
               }
               this.hasUnsavedEdit = true;
+              this.syncEditorChecks();
 
               this.currentView = 'generator';
               this.currentStep = 'contentEntry';
@@ -6684,6 +6808,7 @@ function qrCodeGenerator() {
         };
         this.logoFileName = qrToEdit.logoFileName;
         this.frame = JSON.parse(JSON.stringify(qrToEdit.frame || DEFAULT_IMPORT_FRAME));
+        this.syncEditorChecks();
         if (transitionToGenerator) {
           this.currentView = "generator";
           this.currentStep = "contentEntry";
@@ -6986,6 +7111,7 @@ function qrCodeGenerator() {
       this.saveMemo = draftBackup.saveMemo;
       this.saveTags = draftBackup.saveTags;
       this.download.fileName = draftBackup.downloadFileName;
+      this.syncEditorChecks();
 
       this.$nextTick(() => {
         this.updateQrCode(false);
@@ -7011,6 +7137,7 @@ function qrCodeGenerator() {
       try {
         const zipData = {}; // fflate expects { "filename.png": Uint8Array }
         const nameCountMap = {};
+        const skipped = [];
 
         const targets = this.savedQRCodes.filter(qr => this.selectedIds.includes(qr.id));
         const total = targets.length;
@@ -7028,53 +7155,13 @@ function qrCodeGenerator() {
           // Wait briefly for the DOM to render the SVG and apply the frame (which uses setTimeout)
           await new Promise(resolve => setTimeout(resolve, 250));
 
-          const visibleCanvas = this.showSceneModal ? this.$refs.modalQrCanvas : this.$refs.qrCodeCanvas;
-          const svgElement = visibleCanvas.querySelector("svg");
-          if (!svgElement) continue;
-
-          const svgClone = svgElement.cloneNode(true);
-          const svgViewBox = svgElement.viewBox.baseVal;
-          const aspectRatio = svgViewBox.height > 0 ? svgViewBox.width / svgViewBox.height : 1;
-          const canvasWidth = this.download.size;
-          const canvasHeight = this.download.size / Math.max(aspectRatio, 0.0001);
-
-          // iOS Safari Canvas size limit prevention (Max 16.7 MP)
-          const MAX_CANVAS_AREA = 16000000;
-          let finalWidth = canvasWidth;
-          let finalHeight = canvasHeight;
-
-          if (finalWidth * finalHeight > MAX_CANVAS_AREA) {
-            const scale = Math.sqrt(MAX_CANVAS_AREA / (finalWidth * finalHeight));
-            finalWidth = Math.floor(finalWidth * scale);
-            finalHeight = Math.floor(finalHeight * scale);
+          const blockReason = this.getDrawnQrBlockReason();
+          const exported = blockReason ? null : this.buildExportSvg(this.download.size);
+          if (!exported) {
+            skipped.push({ id: qr.id, name: qr.name || "Untitled QR", reason: blockReason || "It could not be drawn." });
+            continue;
           }
-
-          svgClone.setAttribute("width", `${finalWidth}px`);
-          svgClone.setAttribute("height", `${finalHeight}px`);
-          svgClone.style.width = "";
-          svgClone.style.height = "";
-
-          svgClone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
-          svgClone.setAttribute("xmlns:xlink", "http://www.w3.org/1999/xlink");
-
-          // Add generator credit as metadata
-          const descEl = document.createElementNS("http://www.w3.org/2000/svg", "desc");
-          descEl.textContent = "Generated by QR Coder (https://grindsite.com/tools/qrcoder/)";
-          svgClone.insertBefore(descEl, svgClone.firstChild);
-
-          if (this.download.transparentBg) {
-            const bgRect = Array.from(svgClone.children).find(el => el.tagName.toLowerCase() === 'rect');
-            if (bgRect) {
-              bgRect.setAttribute("fill", "transparent");
-              bgRect.style.fill = "transparent";
-            }
-          }
-
-          // Convert to static array using Array.from for dynamic DOM replacement.
-          this.inlineSvgImages(svgClone);
-
-          const finalSvgStr = new XMLSerializer().serializeToString(svgClone);
-          const svgBlob = new Blob([finalSvgStr], { type: "image/svg+xml;charset=utf-8" });
+          const svgBlob = exported.blob;
           const safeSvgUrl = URL.createObjectURL(svgBlob);
 
           let fileBytes;
@@ -7083,12 +7170,13 @@ function qrCodeGenerator() {
               const arrayBuffer = await svgBlob.arrayBuffer();
               fileBytes = new Uint8Array(arrayBuffer);
             } else {
-              const pngBlob = await this.svgDataUrlToPngBlob(safeSvgUrl, finalWidth, finalHeight);
+              const pngBlob = await this.svgDataUrlToPngBlob(safeSvgUrl, exported.width, exported.height);
               const arrayBuffer = await pngBlob.arrayBuffer();
               fileBytes = new Uint8Array(arrayBuffer);
             }
           } catch (itemErr) {
             console.warn(`[Skip] Failed to process item: ${qr.name || 'Unknown'}`, itemErr);
+            skipped.push({ id: qr.id, name: qr.name || "Untitled QR", reason: "The image could not be created." });
             continue; // Skip failed item and proceed to next
           } finally {
             URL.revokeObjectURL(safeSvgUrl);
@@ -7121,6 +7209,12 @@ function qrCodeGenerator() {
           zipData[`${finalName}.${format}`] = fileBytes;
         }
 
+        const exportedCount = Object.keys(zipData).length;
+        if (exportedCount === 0) {
+          await this.reportSkippedExports(skipped);
+          return;
+        }
+
         this.exportProgress = "Compressing...";
         await new Promise(resolve => setTimeout(resolve, 50)); // Allow UI to render
 
@@ -7151,9 +7245,10 @@ function qrCodeGenerator() {
 
         this.exportProgress = "Completed!";
         await new Promise(resolve => setTimeout(resolve, 400));
-        this.showFlashNotification(`${total} QR codes exported successfully!`);
-        this.hapticFeedback('success');
-        this.selectedIds = [];
+        this.showFlashNotification(`Exported ${exportedCount} of ${total} QR codes.`);
+        this.selectedIds = skipped.map(({ id }) => id);
+        if (skipped.length > 0) await this.reportSkippedExports(skipped);
+        else this.hapticFeedback('success');
 
       } catch (error) {
         console.error("Bulk export failed:", error);
@@ -7278,10 +7373,18 @@ function qrCodeGenerator() {
 
         // Generate appropriate dummy data based on field type
         const key = field.key.toLowerCase();
-        if (key.includes('url') || key === 'address') {
+        if (this.selectedType === 'wifi') {
+          sampleRow.push({ ssid: "MyNetwork", password: "password123", encryption: "WPA", hidden: "false" }[field.key]);
+        } else if (this.selectedType === 'crypto') {
+          sampleRow.push({ currency: "bitcoin", address: "YourWalletAddress" }[field.key]);
+        } else if (this.selectedType === 'sns') {
+          sampleRow.push({ service: "instagram", identifier: "username", message: "" }[field.key]);
+        } else if (key === 'address') {
+          sampleRow.push("123 Sample Street");
+        } else if (key.includes('url')) {
           sampleRow.push("https://example.com");
         } else if (key.includes('phone')) {
-          sampleRow.push("+1234567890");
+          sampleRow.push("1234567890"); // A leading + would be escaped for spreadsheets
         } else if (key.includes('email') || key === 'to') {
           sampleRow.push("sample@example.com");
         } else if (key === 'latitude') {
@@ -7340,7 +7443,7 @@ function qrCodeGenerator() {
          else if (f.key === 'end') regex = /end/i;
          else regex = new RegExp(f.key, 'i');
 
-         this.csvMapping.dynamic[f.key] = this.csvHeaders.find(h => regex.test(h)) || "";
+         this.csvMapping.dynamic[f.key] = this.csvHeaders.find(h => h === f.label) || this.csvHeaders.find(h => regex.test(h)) || "";
       });
     },
     handleCsvDrop(event) {
@@ -7388,7 +7491,8 @@ function qrCodeGenerator() {
         }
 
         this.csvHeaders = parsed[0].map(h => h.trim());
-        this.csvData = parsed.slice(1);
+        // Cells written by escapeCSV start with ' before a formula character
+        this.csvData = parsed.slice(1).map(row => row.map(cell => cell.replace(/^'(?=[\s\uFEFF\xA0]*[=\-+@])/, "")));
 
         // Header name inference (Smart UX)
         this.csvMapping.name = this.csvHeaders.find(h => /name|title/i.test(h)) || "";
@@ -7514,11 +7618,20 @@ function qrCodeGenerator() {
                   specificFormData.crypto[f.key] = f.key === 'currency' ? String(val).trim().toLowerCase() : val;
                 }
                 else if (this.selectedType === 'geo') specificFormData.geo[f.key] = val;
-                else if (this.selectedType === 'sns') specificFormData.sns[f.key] = val;
+                else if (this.selectedType === 'sns') specificFormData.sns[f.key] = f.key === 'service' ? val.toLowerCase() : val;
                 else if (this.selectedType === 'images') specificFormData.images.url = val;
                 else if (this.selectedType === 'video') specificFormData.video.url = val;
               }
           });
+
+          // Without an encryption value, the password tells whether the network is protected
+          if (this.selectedType === 'wifi') {
+            const encryptionColumn = this.csvMapping.dynamic.encryption;
+            const encryptionCell = encryptionColumn ? String(row[this.csvHeaders.indexOf(encryptionColumn)] || "").trim() : "";
+            const { password, encryption } = specificFormData.wifi;
+            if (!encryptionCell && !password) specificFormData.wifi.encryption = "None";
+            else if (!encryptionCell && normalizeWifiEncryption(encryption) === "None") specificFormData.wifi.encryption = "WPA/WPA2";
+          }
 
           if (!hasData || !isRowValid) continue; // Skip if data is empty or invalid
 
@@ -7542,6 +7655,7 @@ function qrCodeGenerator() {
           const dataString = this.getQrDataString.call(dataStringContext);
 
           if (!dataString || dataString.trim() === "") continue;
+          if (this.selectedType === 'url' && this.getUrlProblem(specificFormData.url.address)) continue;
 
           const builderContext = {
             qrOptions: specificOptions,
@@ -7632,10 +7746,19 @@ function qrCodeGenerator() {
         return;
       }
       try {
-        const response = await fetch(qr.previewSvgUrl);
-        const blob = await response.blob();
-        
-        const file = new File([blob], `${qr.name || 'qr_code'}.svg`, { type: blob.type });
+        // The saved preview is a small thumbnail without the frame, so draw the real QR code
+        let blob = null;
+        await this.drawExport(async () => {
+          this.updateQrCode(false);
+          await new Promise(resolve => setTimeout(resolve, 300)); // Logo and frame are drawn asynchronously
+          const blockReason = this.getDrawnQrBlockReason();
+          if (blockReason) throw new Error(blockReason);
+          const exported = this.buildExportSvg(1024);
+          if (exported) blob = await this.svgDataUrlToPngBlob(URL.createObjectURL(exported.blob), exported.width, exported.height);
+        });
+        if (!blob) throw new Error("The QR code could not be drawn");
+
+        const file = new File([blob], `${(qr.name || 'qr_code').replace(/[\\/:*?"<>|]/g, "-")}.png`, { type: blob.type });
 
         if (navigator.canShare({ files: [file] })) {
           await navigator.share({
@@ -7782,6 +7905,10 @@ function qrCodeGenerator() {
       reader.readAsDataURL(file);
     },
     async saveBrandKits(showNotification = true) {
+      if (storageReadFailed.brandKits) {
+        this.showFlashNotification("Saved brand kits could not be read, so saving is paused to protect them. Reload the page.");
+        return;
+      }
       try {
         const db = await this.openIdb();
         const tx = db.transaction('brandKits', 'readwrite');
@@ -7802,15 +7929,15 @@ function qrCodeGenerator() {
       try {
         const db = await this.openIdb();
         if (db.objectStoreNames.contains('brandKits')) {
-          const saved = await new Promise(resolve => {
+          const saved = await new Promise((resolve, reject) => {
             const tx = db.transaction('brandKits', 'readonly');
             const req = tx.objectStore('brandKits').getAll();
             req.onsuccess = () => resolve(req.result);
-            req.onerror = () => resolve([]);
+            req.onerror = () => reject(req.error);
           });
           if (saved && saved.length > 0) {
             this.brandKits = saved;
-            if (this.brandKits.length > 0) this.activeBrandKitId = this.brandKits[0].id;
+            if (!this.getActiveBrandKit()) this.activeBrandKitId = this.brandKits[0].id;
             return;
           }
         }
@@ -7847,6 +7974,7 @@ function qrCodeGenerator() {
         }
       } catch (e) {
         console.warn("Failed to load brand kits", e);
+        storageReadFailed.brandKits = true;
         this.brandKits = [];
       }
     },
@@ -8001,6 +8129,7 @@ function unlockAppFromOtherTab() {
         await app.loadProjects();
         await app.loadSavedQRCodes();
         await app.loadMyTemplates();
+        await app.loadBrandKit();
       } catch (reloadError) {
         console.warn("Failed to reload data after unlock", reloadError);
       }
@@ -8060,7 +8189,10 @@ if (navigator.locks && typeof navigator.locks.request === "function") {
 // Activates the waiting worker, then reloads once it controls the page
 async function applyAppUpdate() {
   const app = window.$app;
-  if (app && app.hasUnsavedEdit) await app.saveDraft();
+  if (app && app.hasUnsavedEdit && await app.saveDraft() === false) {
+    app.showFlashNotification("Save your file first, then reload.");
+    return;
+  }
   const registration = 'serviceWorker' in navigator ? await navigator.serviceWorker.getRegistration() : null;
   if (registration && registration.waiting) {
     navigator.serviceWorker.addEventListener('controllerchange', () => window.location.reload(), { once: true });
@@ -8076,7 +8208,7 @@ function notifyAppUpdate() {
     const message = app.hasUnsavedEdit
       ? "✨ App update ready. Your edits are kept as a draft when you reload."
       : "✨ App update ready. Reload to apply.";
-    app.showFlashNotification(message, true);
+    app.updatePromptMessage = message;
   });
 }
 

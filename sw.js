@@ -1,5 +1,5 @@
 // Update this version to trigger a cache update (Format: YYYYMMDD-Revision)
-const CACHE_NAME = "grindqrcoder-v20261222-1";
+const CACHE_NAME = "grindqrcoder-v20261222-2";
 const urlsToCache = [
   "./",
   "./index.html",

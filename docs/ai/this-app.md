@@ -17,6 +17,9 @@ Values, formats, past faults and reasons for this product. `AGENTS.md` is what t
 - Backups: `.qrcoder` (JSON) and `.qrcoder-theme` (design assets). Opened via the File System Access API, drag and drop, or `launchQueue`. Optional `GRINDEN2` encryption: minimum 8 characters, passwords normalized to NFC.
 - Opening a backup asks whether to merge or overwrite when the library holds any QR code, project, brand or template. A merge keeps the current save target and password and marks the library as unsaved. Backups open and save up to 200 MB (`MAX_BACKUP_BYTES`).
 - Downloading or sharing from the dashboard borrows the editor to draw (`borrowEditorForDashboard`) and then restores what was in it.
+- A backup changed outside the window since it was opened or saved (size or time differs) asks before it is overwritten.
+- ZIP exports check every QR code and list the ones left out, with the reason; those stay selected.
+- A Wi-Fi network other than an open one needs its password. In a CSV without an encryption value, a password means WPA and none means an open network.
 - CSV import: unmapped fields take what was typed in the editor, never the content of a saved QR code, and only for the imported type.
 - SVG logos are inlined into an exported SVG only when nothing changes by it (`canInlineSvgLogo`); otherwise they stay an image.
 - Imports go through the `sanitizeImported*` helpers. Image fields accept `data:image/...` URLs only, so imported files cannot make the app load remote URLs.
@@ -32,6 +35,8 @@ Values, formats, past faults and reasons for this product. `AGENTS.md` is what t
 
 - Look, top bar, shortcuts, toasts, dialogs, wording and languages follow the UI section of the PWA rules (`pwa.md`). Do not restate them here; add only what differs.
 - Exempt from the PWA shape and toast rules: qrcoder keeps its own layout (tabs and cards), corner radius and shadows, and its own toast (`flash-toast`, placed by the app) next to the update prompt. Do not migrate it to `rounded-md` or `showToast`.
+- `flash-toast` and `update-toast` share one container, so a message never replaces the update prompt.
+- The Quiet Zone and Minimum Size results follow what the library draws: whole-pixel modules in a 320 px image, the rest as margin.
 - Use `@input.debounce`, never `x-model.debounce`.
 - Dialogs: `appAlert()`, `appConfirm()` and `appPrompt()` follow the signatures in the PWA rules (`pwa.md`). They are Alpine modals; in Alpine handlers use `await appConfirm(...)`.
 - Product-specific top-bar controls: none. QR Coder has no Alt+N; it has Undo and Redo (Cmd/Ctrl+Z, Cmd/Ctrl+Y) instead.
